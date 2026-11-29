@@ -13,6 +13,10 @@
 # to a `secrets_file:` map or `api_key_env:` from an environment variable.
 # Add/rotate keys in the pool or env, never in this document.
 providers:
+  # Endpoint registry entry only -- DISABLED. No intent binds a model to it, so
+  # it contributes zero backends to the race pool (verified via
+  # build_backends_from_models_file for both intents). Kept deliberately: the
+  # opencode-go credential it once used is expired and removed from Hermes.
   opencode:
     base_url: https://opencode.ai/zen/v1
     api_key: ""
@@ -22,21 +26,58 @@ providers:
       User-Agent: HermesAgent/0.20.6
   gemini:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    # Resolved at load time: Hermes credential pool first, then secrets_file,
+    # then api_key_env. To pin a proxy-owned key instead of the pool, rename the
+    # ref (e.g. gemini_proxy) and define that name in secrets_file -- a name that
+    # is absent from ~/.hermes/auth.json guarantees the pool cannot win.
     api_key_ref: gemini
+    headers: {}
+  nvidia:
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_ref: nvidia
+    api_key_env: NVIDIA_API_KEY
+    requires_api_key: true
     headers: {}
 
 intents:
-  # Context-compression traffic: gemini + nemotron.
+  # Context-compression traffic: gemini solo (1M native context window,
+  # confirmed via ai.google.dev). nemotron-3.5-lightning-free removed
+  # 2026-09-17: its opencode.ai/zen deployment serves only 262,144 tokens
+  # (verified via models.dev/pi.dev/opencode zen docs, NOT the model
+  # card's 1M architectural max -- NVIDIA's own NIM docs confirm 262,144
+  # is the native default serving window unless the host explicitly opts
+  # into VLLM_ALLOW_LONG_MAX_MODEL_LEN=1, which opencode.ai/zen has not).
+  # With Hermes compaction triggering near the model window, a 262K-serving
+  # backend hard-fails (summary_generation_aborted) on every large compaction
+  # -- a permanent loser, not a fallback. Gemini alone covers the full middle
+  # window. Hermes's own auxiliary fallback (main-agent model) engages
+  # automatically if gemini itself fails -- no explicit fallback_chain needed
+  # for a provider:custom task, verified in agent/auxiliary_client.py
+  # (_try_main_agent_model_fallback fires whenever the configured route's
+  # fallback_chain is empty/exhausted).
+  #
+  # 2026-11-29: lite -> gemini-3.6-flash. Full flash instead of lite for
+  # summary fidelity at very large middle windows. All 1M flash tiers list
+  # at the same per-M price (3.6 / 3.7 / 3.8); 3.8 and 3.7 answered 503
+  # UNAVAILABLE / timeouts from this key while 3.6 answered 200 in 1.2-3.0s,
+  # so 3.6 is the reliable one today. Swap the id to upgrade when capacity
+  # allows; nothing else in the config changes.
   compaction:
+    gemini:
+      - model: gemini-3.6-flash
+        extra_body:
+          reasoning_effort: minimal
+
+  # mcp / skills_hub / title-generation traffic: Gemini plus NVIDIA.
+  # NVIDIA adds the supplied DeepSeek multimodal, GLM, and Nemotron models.
+  # Nemotron removed after opencode.ai/zen returned HTTP 403 FreeTierError,
+  # leaving no usable result for auxiliary title generation.
+  toolchain_mcp:
     gemini:
       - model: gemini-3.1-flash-lite
         extra_body:
           reasoning_effort: minimal
-    opencode:
-      - nemotron-3.5-lightning-free
-
-  # mcp / skills_hub / title-generation traffic: laguna + nemotron.
-  toolchain_mcp:
-    opencode:
-      - laguna-s-2.1-free
-      - nemotron-3.5-lightning-free
+    nvidia:
+      - deepseek-ai/deepseek-v4.1-flash
+      - z-ai/glm-5.3-flash
+      - nvidia/nemotron-3-super-120b-a12b

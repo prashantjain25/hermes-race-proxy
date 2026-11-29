@@ -153,6 +153,8 @@ field so you can see who won:
 4. First real answer wins, tagged with `_race_proxy.winner` and `_race_proxy.latency`.
 5. Everyone else still running finishes on their own thread and gets thrown away; nothing waits on the losers.
 
+An upstream HTTP 401 or 503 temporarily removes that endpoint/credential from later races for 15 minutes. Models sharing that endpoint and credential share the cooldown; other providers stay eligible. `/health` reports each model's availability and remaining cooldown. Cooldown state is in memory and resets when the proxy process restarts. `scripts/probe_nvidia_models.py` performs an explicit NVIDIA availability check, sending only `Hi` to each configured NVIDIA model.
+
 Point it at any combination of paid, free, local, or hosted backends. Swap the placeholders in `examples/race_proxy.example.yaml` for your own providers and models.
 
 ## Why this exists
@@ -241,26 +243,28 @@ The model lineup is declared once in `config/race-models.yaml`, anchors-first: t
 ```yaml
 # config/race-models.yaml
 providers:
-  opencode:                     # keyless free tier — no key at all
-    base_url: https://opencode.ai/zen/v1
-    api_key: ""
-    headers: {}
   gemini:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
-    api_key_ref: gemini         # resolved at load time, never stored here
+    api_key_ref: gemini         # pool, then secrets_file, then api_key_env
+  nvidia:
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_ref: nvidia
+    api_key_env: NVIDIA_API_KEY
+    requires_api_key: true      # skipped, not failed, when the key is absent
 
 intents:
   compaction:                   # context-compression traffic
     gemini:
+      - model: gemini-3.6-flash
+        extra_body: { reasoning_effort: minimal }
+  toolchain_mcp:                # mcp / skills_hub / title-generation traffic
+    gemini:
       - model: gemini-3.1-flash-lite
         extra_body: { reasoning_effort: minimal }
-      - gemini-3.5-flash-lite
-    opencode:
-      - nemotron-3.5-lightning-free
-  toolchain_mcp:                # mcp / skills_hub traffic
-    opencode:
-      - laguna-s-2.1-free
-      - nemotron-3.5-lightning-free
+    nvidia:
+      - deepseek-ai/deepseek-v4.1-flash
+      - z-ai/glm-5.3-flash
+      - nvidia/nemotron-3-super-120b-a12b
 ```
 
 `config/race_proxy_compaction.local.yaml` is the listener/timeout file that points at it. Relative `models_file`/`secrets_file` paths resolve against the config file's own directory, so the whole `config/` can be cloned or moved anywhere:
@@ -271,8 +275,11 @@ port: 8977
 timeout: 300
 require_finish_reason: stop
 models_file: race-models.yaml
-pool_file: ~/.hermes/auth.json
+secrets_file: ${HERMES_HOME}/race-proxy-secrets.yaml
+pool_file: ${HERMES_HOME}/auth.json
 ```
+
+`$HERMES_HOME` / `${HERMES_HOME}` expands in `models_file`, `secrets_file` and `pool_file` at load time, falling back to `~/.hermes` when the variable is unset — so a committed config carries no absolute home path and no key.
 
 Every backend produced from the anchors above binds to its provider's endpoint, deduped by `(model, endpoint)` so a model shared across anchors isn't raced twice. `intents` anchors and `providers` can be split into separate concerns cleanly (e.g. a provider registry that `alias_of`-shares one endpoint under several names).
 
@@ -516,7 +523,8 @@ Compaction calls in particular send `stream: true` when Hermes has a progress ho
 | `backends[].command` | Only used when `caller: "cli"`. Argv list for the vendor's official CLI. |
 | `models_file` | Path to `race-models.yaml` (resolved relative to this config file). When set and no inline `backends:` is present, every model under the `intents:` anchors becomes the raced backends. |
 | `pool_file` | Credential-pool JSON used to resolve any `api_key_ref`. Hermes default is `~/.hermes/auth.json` → `credential_pool.<provider>`. |
-| `secrets_file` | Optional YAML/JSON map of `ref: key` for providers not covered by the pool. |
+| `secrets_file` | Optional YAML/JSON map of `ref: key` for providers not covered by the pool. Supports `$HERMES_HOME` (default `~/.hermes`). Keep the file outside the repo and `chmod 600` it. A ref name absent from the credential pool guarantees the proxy's own map wins. |
+| `compaction_memory` | Compaction intent only. `enabled`, `target_model`, `format` (`auto`/`kv`/`json`/`xml`), `default_format`. Appends a stable-key memory snapshot requirement to the summarizer's system message; never replaces the caller's contract. Text only — hosted APIs accept no foreign KV state. |
 | `intent` | Optional — expand only this one anchor from `models_file` instead of all anchors. |
 
 ## Extending: custom repairs / discovery / providers
@@ -546,7 +554,7 @@ See `examples/custom_discovery_example.py` (2 fixed backends plus the top 2 fast
 - **No auth on the proxy itself.** Meant to live on localhost. Put a real reverse proxy with real auth in front if exposing it.
 - **The token-starvation floor is a single global constant, not per-model.** `MIN_SAFE_MAX_TOKENS` (2000) applies across all backends; raise it if a heavy-reasoning-overhead model still starves.
 - **Trial/credit-limited discovery APIs need your own production judgment.** The example discovery script probes NVIDIA's build.nvidia.com catalog, an explicit TRIAL service under NVIDIA's API Trial Terms (credit-limited, ~40 RPM account-wide, undocumented, not licensed for production traffic). Treat any trial/free-tier discovered backend as best-effort supplementary, racing alongside more predictable fixed backends, not alone.
-- **No automated test suite yet.** Tested by hand against live free-tier endpoints; treat accordingly.
+- **The test suite is unit-level, not a provider conformance run.** It covers the config loader, endpoint/credential cooldown, and warmup argument passthrough; live provider behavior is still verified by hand against real endpoints.
 
 ## Contributing / License
 

@@ -36,6 +36,7 @@ embed the proxy in something else instead of running it standalone.
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
@@ -68,6 +69,12 @@ MIN_PER_ATTEMPT_TIMEOUT = 5.0
 repair retries), regardless of how many rungs are queued up. Prevents a
 registry with many strategies from slicing the overall race timeout into
 attempts too short to ever succeed."""
+
+BACKEND_COOLDOWN_SECONDS = 15 * 60
+"""Cooldown applied after an upstream endpoint returns HTTP 401 or 503."""
+BACKEND_COOLDOWN_STATUS_CODES = frozenset({401, 503})
+_BACKEND_COOLDOWNS: dict[tuple[str, bytes], float] = {}
+_BACKEND_COOLDOWNS_LOCK = threading.Lock()
 
 MAX_CONCURRENT_RACE_WORKERS = 32
 """Ceiling on the SHARED thread pool's worker count (see _SHARED_EXECUTOR
@@ -125,7 +132,7 @@ class Backend:
     are independent axes, see callers/base.py's docstring.
     """
 
-    __slots__ = ("name", "base_url", "model", "api_key", "headers", "repairs", "caller", "extra_body")
+    __slots__ = ("name", "base_url", "model", "api_key", "headers", "repairs", "caller", "extra_body", "_cooldown_key")
 
     def __init__(
         self, name: str, base_url: str, model: str, api_key: str = "",
@@ -136,6 +143,12 @@ class Backend:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key or ""
+        # Backends sharing an endpoint and credential are one upstream API
+        # for cooldown purposes, even when they serve different models.
+        self._cooldown_key = (
+            self.base_url,
+            hashlib.sha256(self.api_key.encode("utf-8")).digest(),
+        )
         self.headers = headers or {}
         # Fixed fields merged into every outbound request body for this
         # backend specifically (e.g. a vendor-specific reasoning/thinking
@@ -154,6 +167,35 @@ class Backend:
         # a callers.cli_caller.CliCaller (or your own Caller subclass)
         # to reach a backend that isn't an HTTP endpoint at all.
         self.caller = caller if caller is not None else HttpCaller(self.base_url)
+
+    def cooldown_remaining(self) -> float:
+        """Seconds until this endpoint/credential may re-enter a race."""
+        with _BACKEND_COOLDOWNS_LOCK:
+            disabled_until = _BACKEND_COOLDOWNS.get(self._cooldown_key, 0.0)
+        return max(0.0, disabled_until - time.monotonic())
+
+    def health_status(self) -> dict:
+        remaining = self.cooldown_remaining()
+        return {
+            "name": self.name,
+            "available": remaining <= 0,
+            "cooldown_remaining_seconds": round(remaining, 1),
+        }
+
+    def _disable_after_http_failure(self, status_code: Optional[int]) -> None:
+        if status_code not in BACKEND_COOLDOWN_STATUS_CODES:
+            return
+        now = time.monotonic()
+        with _BACKEND_COOLDOWNS_LOCK:
+            disabled_until = max(
+                _BACKEND_COOLDOWNS.get(self._cooldown_key, 0.0),
+                now + BACKEND_COOLDOWN_SECONDS,
+            )
+            _BACKEND_COOLDOWNS[self._cooldown_key] = disabled_until
+        logger.warning(
+            "backend-temporarily-disabled endpoint=%s model=%s status=%d cooldown=%.0fs",
+            self.base_url, self.model, status_code, BACKEND_COOLDOWN_SECONDS,
+        )
 
     def _do_request(self, body: dict, timeout: float) -> dict:
         """One fetch attempt against this backend, via ``self.caller``
@@ -268,6 +310,8 @@ class Backend:
             backend_name=self.name,
         )
 
+        self._disable_after_http_failure(result.get("status_code"))
+
         result["latency"] = time.monotonic() - t_start
         return result
 
@@ -321,8 +365,37 @@ def race(backends: list[Backend], payload: dict, timeout: float, require_finish_
     """
     t_start = time.time()
     results_seen = []
+    available_backends = []
+    cooling_backends = []
+    for backend in backends:
+        remaining = backend.cooldown_remaining()
+        if remaining > 0:
+            cooling_backends.append((backend.name, remaining))
+            logger.info(
+                "race-skip backend=%s cooldown_remaining=%.1fs",
+                backend.name, remaining,
+            )
+        else:
+            available_backends.append(backend)
+
+    if not available_backends:
+        if cooling_backends:
+            details = ", ".join(
+                f"{name} ({remaining:.1f}s)" for name, remaining in cooling_backends
+            )
+            error = f"All configured backends are temporarily disabled; retry after: {details}"
+        else:
+            error = "No backends are configured."
+        return {
+            "ok": False,
+            "backend": None,
+            "latency": time.time() - t_start,
+            "data": None,
+            "error": error,
+        }
+
     ex = _get_shared_executor()
-    futures = {ex.submit(b.call, payload, timeout): b for b in backends}
+    futures = {ex.submit(b.call, payload, timeout): b for b in available_backends}
     try:
         for fut in concurrent.futures.as_completed(futures, timeout=timeout + 5):
             b = futures[fut]
@@ -373,6 +446,7 @@ class RaceProxyHandler(BaseHTTPRequestHandler):
     backends: list[Backend] = []
     timeout: float = DEFAULT_TIMEOUT
     require_finish_reason: Optional[str] = "stop"
+    compaction_memory: dict = {}
 
     def log_message(self, fmt, *args):
         logger.info("%s - %s", self.address_string(), fmt % args)
@@ -406,6 +480,7 @@ class RaceProxyHandler(BaseHTTPRequestHandler):
             self._send_json(200, {
                 "status": "ok",
                 "backends": [b.name for b in self.backends],
+                "backend_health": [b.health_status() for b in self.backends],
                 "timeout": self.timeout,
                 # Connection-pool stats per host, same shape a DB pool's
                 # metrics endpoint typically exposes (active/idle
@@ -446,6 +521,14 @@ class RaceProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             _ctx = f"in_bytes={length} (message summary failed)"
         logger.info("race-start %s", _ctx)
+
+        # Optional memory-block augmentation (compaction intent). Appends only;
+        # never replaces the caller's summarization contract.
+        _cm = getattr(self, "compaction_memory", None)
+        if _cm and _cm.get("enabled"):
+            payload = augment_compaction_payload(payload, _cm)
+            logger.info("compaction-memory format=%s target_model=%r",
+                        select_memory_format(_cm), _cm.get("target_model") or "")
 
         _t = time.time()
         result = race(self.backends, payload, self.timeout, self.require_finish_reason)
@@ -550,8 +633,14 @@ def build_backends_from_models_file(models_file: str, intent: Optional[str], sec
                 # to the secrets map (e.g. a local secrets file), so keys stay
                 # out of the source-of-truth doc.
                 api_key = _pool_token(pool_file, ref) or (secrets or {}).get(ref, "")
-            elif not api_key and pconf.get("api_key_env"):
+            if not api_key and pconf.get("api_key_env"):
                 api_key = os.environ.get(pconf["api_key_env"], "")
+            if pconf.get("requires_api_key") and not api_key:
+                logger.warning(
+                    "skipping provider=%s intent=%s because its required credential is unavailable",
+                    pname, iname,
+                )
+                continue
             headers = pconf.get("headers", {})
             if isinstance(models, str):
                 models = [models]
@@ -572,6 +661,91 @@ def build_backends_from_models_file(models_file: str, intent: Optional[str], sec
     return backends
 
 
+_MEMORY_MARKER = "## MEMORY SNAPSHOT"
+
+_MEMORY_INSTRUCTIONS = {
+    "kv": (
+        'After the structured summary, append one final section titled "## MEMORY SNAPSHOT".\n'
+        'Inside it emit ONLY lines of the form `key = value`, one fact per line, no prose and no bullets.\n'
+        'Use stable keys in this order: goal, constraint.N, decision.N, artifact.N, error.N, open_loop.N, next_action.\n'
+        'N is a zero-based index (constraint.0, constraint.1, ...).\n'
+        'Preserve exact identifiers verbatim: file paths, commands, config keys, provider ids, error strings, URLs. '
+        'Write secrets as [REDACTED]. Omit any key that has no value.\n'
+    ),
+    "json": (
+        'After the structured summary, append one final section titled "## MEMORY SNAPSHOT" containing a single '
+        'fenced ```json block with this shape: {"goal": str, "constraints": [str], "decisions": [str], '
+        '"artifacts": [str], "errors": [str], "open_loops": [str], "next_action": str}.\n'
+        'Every array item is one self-contained fact. Preserve exact identifiers verbatim (paths, commands, '
+        'config keys, provider ids, error strings, URLs); write secrets as [REDACTED]. Omit empty fields.\n'
+    ),
+    "xml": (
+        'After the structured summary, append one final section titled "## MEMORY SNAPSHOT" containing only:\n'
+        '<memory_snapshot><goal>...</goal><constraints><item>...</item></constraints>'
+        '<decisions><item>...</item></decisions><artifacts><item>...</item></artifacts>'
+        '<errors><item>...</item></errors><open_loops><item>...</item></open_loops>'
+        '<next_action>...</next_action></memory_snapshot>\n'
+        'One fact per item. Preserve exact identifiers verbatim; write secrets as [REDACTED]. Omit empty elements.\n'
+    ),
+}
+
+# Substring -> the text shape that family is most used to reading. Evidence says
+# the delimiter itself moves accuracy by well under a point for frontier models;
+# the value here is the stable-key memory block, not the wrapper syntax.
+_FAMILY_FORMATS = (
+    (("claude", "anthropic"), "xml"),
+    (("gpt", "openai", "codex"), "json"),
+    (("gemini", "google"), "json"),
+    (("deepseek", "qwen", "glm", "kimi", "minimax", "mimo", "llama", "mistral"), "kv"),
+)
+
+
+def select_memory_format(rules: dict) -> str:
+    """Pick a memory-block shape: explicit ``format`` wins, else target-model family, else default."""
+    fmt = str(rules.get("format") or "auto").strip().lower()
+    if fmt in _MEMORY_INSTRUCTIONS:
+        return fmt
+    target = str(rules.get("target_model") or "").strip().lower()
+    for needles, mapped in _FAMILY_FORMATS:
+        if any(n in target for n in needles):
+            return mapped
+    default = str(rules.get("default_format") or "kv").strip().lower()
+    return default if default in _MEMORY_INSTRUCTIONS else "kv"
+
+
+def augment_compaction_payload(payload: dict, rules: Optional[dict]) -> dict:
+    """Append a memory-block output requirement to the summarizer's system message.
+
+    This is the closest a black-box proxy can get to "native memory": a stable
+    key/value text block the target model reads like recalled state, appended to
+    (never replacing) the caller's own summarization contract. The summary stays
+    plain text, so any consumer that treats it as an assistant message is
+    unaffected. No-op when disabled, when there is no system message, or when
+    the marker is already present (idempotent across retries).
+    """
+    if not isinstance(payload, dict) or not rules or not rules.get("enabled"):
+        return payload
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return payload
+    messages = list(messages)
+    idx = next((i for i, m in enumerate(messages)
+                if isinstance(m, dict) and m.get("role") == "system"), None)
+    if idx is None:
+        return payload
+    msg = messages[idx]
+    content = msg.get("content")
+    if isinstance(content, str):
+        if _MEMORY_MARKER in content:
+            return payload
+        messages[idx] = {**msg, "content": content.rstrip() + "\n\n" + _MEMORY_INSTRUCTIONS[select_memory_format(rules)]}
+    elif isinstance(content, list):
+        if any(isinstance(p, dict) and _MEMORY_MARKER in str(p.get("text") or "") for p in content):
+            return payload
+        messages[idx] = {**msg, "content": [*content, {"type": "text", "text": _MEMORY_INSTRUCTIONS[select_memory_format(rules)]}]}
+    return {**payload, "messages": messages}
+
+
 def load_config(path: Optional[str]) -> dict:
     if path is None:
         return {}
@@ -587,7 +761,14 @@ def load_config(path: Optional[str]) -> dict:
     cfg_dir = os.path.dirname(os.path.abspath(path)) if path else "."
 
     def _abspath(p: str) -> str:
-        p = os.path.expanduser(p)
+        # ``$HERMES_HOME`` / ``${HERMES_HOME}`` keeps machine-local files
+        # (secrets_file, pool_file) portable across users and custom Hermes
+        # roots; when the variable is unset it falls back to the conventional
+        # ~/.hermes, so no absolute home path is ever baked into a committed
+        # config. Other env vars still expand via expandvars.
+        home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+        p = p.replace("${HERMES_HOME}", home).replace("$HERMES_HOME", home)
+        p = os.path.expanduser(os.path.expandvars(p))
         return p if os.path.isabs(p) else os.path.join(cfg_dir, p)
 
     # Single-file model source of truth: a ``models_file`` pointer replaces
@@ -606,7 +787,8 @@ def load_config(path: Optional[str]) -> dict:
             except Exception as e:
                 logger.warning("could not load secrets_file %s: %s", sf, e)
         cfg["backends"] = build_backends_from_models_file(
-            _abspath(mf), cfg.get("intent"), _secrets, cfg.get("pool_file"),
+            _abspath(mf), cfg.get("intent"), _secrets,
+            _abspath(cfg["pool_file"]) if cfg.get("pool_file") else None,
         )
     return cfg
 
@@ -699,6 +881,7 @@ def run_server(cfg: dict, host: Optional[str] = None, port: Optional[int] = None
     RaceProxyHandler.backends = backends
     RaceProxyHandler.timeout = timeout
     RaceProxyHandler.require_finish_reason = require_finish_reason
+    RaceProxyHandler.compaction_memory = cfg.get("compaction_memory") or {}
 
     server = ThreadingHTTPServer((host, port), RaceProxyHandler)
     logger.info(

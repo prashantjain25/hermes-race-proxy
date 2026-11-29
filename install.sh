@@ -149,7 +149,8 @@ port: $port
 timeout: $timeout
 require_finish_reason: stop
 models_file: race-models.yaml
-pool_file: $HERMES_HOME/auth.json
+secrets_file: \${HERMES_HOME}/race-proxy-secrets.yaml
+pool_file: \${HERMES_HOME}/auth.json
 EOF
     echo "  generated $out"
   else

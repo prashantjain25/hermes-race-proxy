@@ -13,6 +13,11 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RACE_PROXY_DIR="$SCRIPT_DIR"
 
+# Exported so config paths like ${HERMES_HOME}/race-proxy-secrets.yaml resolve
+# against the same root this launcher uses; the proxy itself falls back to
+# ~/.hermes when the variable is absent.
+export HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+
 # --- Proxy A: compaction (slow, 300s). ---
 COMP_CONFIG="$RACE_PROXY_DIR/config/race_proxy_compaction.local.yaml"
 COMP_ENTRY="$RACE_PROXY_DIR/race_proxy_compaction.py"
@@ -35,9 +40,33 @@ RACE_PROXY_LOCKDIR="$HOME/.hermes/race_proxy.lock"
 
 PYTHON_BIN="$HOME/.hermes/hermes-agent/venv/bin/python"
 REAL_HERMES="$HOME/.local/bin/hermes-real"
+SC_CREDENTIALS="$HOME/.standardcompute/credentials.json"
 
 [ -x "$PYTHON_BIN" ] || PYTHON_BIN="$(command -v python3)"
 [ -x "$REAL_HERMES" ] || { echo "error: real hermes not found: $REAL_HERMES" >&2; exit 1; }
+
+# --- Standard Compute key sync: hermes's bare `model:` block derives its key
+# env var from the base_url host (api.stdcmpt.com -> STDCMPT_API_KEY, see
+# hermes_cli/runtime_provider.py:_host_derived_api_key). `standardcompute
+# login` is the account's source of truth for that key and updates
+# ~/.standardcompute/credentials.json when it's rotated; without this, a
+# rotation there only reaches hermes after someone hand-edits ~/.hermes/.env.
+# Reads the cached credential fresh on every launch and exports over
+# whatever .env set. Silent no-op (falls back to .env) if not signed in --
+# never blocks a launch on this.
+_sync_standardcompute_key() {
+  [ -f "$SC_CREDENTIALS" ] || return 0
+  local key
+  key="$("$PYTHON_BIN" -c "
+import json
+try:
+    print(json.load(open('$SC_CREDENTIALS')).get('apiKey', ''))
+except Exception:
+    pass
+" 2>/dev/null)"
+  [ -n "$key" ] && export STDCMPT_API_KEY="$key"
+}
+_sync_standardcompute_key
 
 # --- Lock: serialize refcount/pidfile mutation across concurrent launches. ---
 _acquire_lock() {
@@ -105,6 +134,11 @@ _stop_proxies() {
   fi
   _release_lock
 }
+
+# `hermes chat` bypasses proxy lifecycle as before.
+if [ "${1:-}" = "chat" ]; then
+  exec "$REAL_HERMES" "$@"
+fi
 
 _start_proxies
 

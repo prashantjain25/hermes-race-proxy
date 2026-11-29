@@ -3,6 +3,58 @@
 All notable changes to this project are documented here. Dates are when the
 change landed, not when it was designed.
 
+## 1.3.0 — 2026-11-29
+
+Endpoint cooldowns, proxy-owned credentials, and a compaction memory block. The
+two proxies still run as before; this release makes failure handling predictable
+and lets the compaction summary carry a stable-key state block instead of prose
+alone.
+
+### Added
+- **Endpoint/credential cooldown.** An upstream HTTP 401 or 503 benches that
+  `(base_url, credential)` pair for 15 minutes; every model sharing it is
+  skipped by later races, other providers stay eligible. `/health` reports
+  `available` and `cooldown_remaining_seconds` per model. State is in memory
+  and resets with the process.
+- **NVIDIA provider support.** `config/race-models.yaml` gains an NVIDIA
+  endpoint entry (`api_key_ref: nvidia`, `api_key_env: NVIDIA_API_KEY`,
+  `requires_api_key: true`) so a keyless install skips it instead of failing.
+  `scripts/probe_nvidia_models.py` performs an explicit availability check.
+- **`compaction_memory`.** Compaction intent only: appends a stable-key
+  `## MEMORY SNAPSHOT` requirement to the summarizer's system message, in a
+  shape chosen from the target model's family (`xml` for Claude, `json` for
+  GPT/Gemini, `kv` for DeepSeek/Qwen/GLM/Kimi/MiMo, `default_format` fallback).
+  Append-only and idempotent; the caller's own summarization contract is never
+  replaced. This is text, not KV state — no hosted API accepts another model's
+  KV tensors.
+- **`secrets_file` portability.** `secrets_file`, `pool_file` and `models_file`
+  accept `$HERMES_HOME` / `${HERMES_HOME}`, falling back to `~/.hermes` when the
+  variable is unset, so a committed config carries no absolute home path.
+- `hermes-warmup.sh` exports `HERMES_HOME`, syncs a rotated Standard Compute
+  API key from `~/.standardcompute/credentials.json` before launch (silent
+  no-op when absent), and forwards `hermes chat` straight to the real CLI.
+- `tests/test_nvidia_cooldown.py` covers the cooldown gate and NVIDIA model
+  binding.
+
+### Changed
+- Compaction backend moved from `gemini-3.1-flash-lite` to `gemini-3.6-flash`
+  for summary fidelity at very large middle windows. All 1M flash tiers price
+  the same per million; 3.6 was the one answering cleanly while 3.8/3.7
+  returned 503/high-demand.
+- `install.sh` generates `secrets_file: ${HERMES_HOME}/...` and
+  `pool_file: ${HERMES_HOME}/...` (escaped placeholders), not an absolute path.
+- README config example refreshed to the current Gemini + NVIDIA lineup, plus
+  cooldown and config-reference updates.
+
+### Fixed
+- `pool_file` was passed to the credential resolver without env expansion:
+  `${HERMES_HOME}/auth.json` stayed literal, `_pool_token` opened nothing, and
+  providers with `requires_api_key: true` were silently dropped from the race
+  (observed as 8978 going from four backends to one). `pool_file` now resolves
+  through the same path helper as `models_file` and `secrets_file`.
+- `augment_compaction_payload()` no longer mutates the caller's message list,
+  and the memory marker makes repeated passes idempotent.
+
 ## Unreleased
 
 ### Removed
